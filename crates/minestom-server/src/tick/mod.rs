@@ -40,9 +40,9 @@ use minestom_protocol::login::GameProfile;
 use minestom_protocol::play::{
     ChangeGameStatePacket, ChunkBatchFinishedPacket, ChunkBatchStartPacket, GameStateReason,
     JoinGamePacket, PlayDisconnectPacket, PlayKeepAlivePacket, PlayerAbilitiesPacket,
-    PlayerInfoAddEntry, PlayerInfoGameModePacket, PlayerInfoUpdatePacket,
-    PlayerPositionAndLookPacket, PlayerSpawnInfo, ServerDifficultyPacket, SpawnPositionPacket,
-    UnloadChunkPacket, UpdateHealthPacket, UpdateViewPositionPacket, WorldPos,
+    PlayerInfoEntry, PlayerInfoUpdatePacket, PlayerPositionAndLookPacket, PlayerSpawnInfo,
+    ServerDifficultyPacket, SpawnPositionPacket, UnloadChunkPacket, UpdateHealthPacket,
+    UpdateViewPositionPacket, WorldPos,
 };
 use minestom_scheduler::SchedulerManager;
 use minestom_text::{Component, NamedTextColor};
@@ -93,6 +93,7 @@ pub(super) struct ActivePlayer {
     pub(super) view_distance: u8,
     pub(super) instance: InstanceContainer,
     pub(super) loaded_chunks: FxHashSet<ChunkPos>,
+    pub(super) pending_chunk_stream: bool,
     pub(super) pending_teleport_id: Option<i32>,
     pub(super) next_teleport_id: i32,
     pub(super) forced_resource_packs: FxHashSet<Uuid>,
@@ -152,27 +153,50 @@ impl ActivePlayer {
             });
         }
 
-        // 2. Stream newly entered chunks inside `targets`
-        let missing_for_client: Vec<ChunkPos> = targets
+        // 2. Stream newly entered chunks inside `targets`, capped to free outbound capacity
+        // so large view distances never overflow `bounded(1024)` or drop `ChunkBatchFinishedPacket`.
+        let missing_all: Vec<ChunkPos> = targets
             .iter()
             .copied()
             .filter(|c| !self.loaded_chunks.contains(c))
             .collect();
-        if missing_for_client.is_empty() {
+        if missing_all.is_empty() {
+            self.pending_chunk_stream = false;
             return;
         }
-        let Ok(payloads) = self.instance.chunk_packet_payloads(&missing_for_client) else {
+
+        let free_slots = self
+            .outbound_tx
+            .capacity()
+            .unwrap_or(1024)
+            .saturating_sub(self.outbound_tx.len());
+        let batch_budget = free_slots.saturating_sub(8).min(128);
+        if batch_budget == 0 {
+            self.pending_chunk_stream = true;
+            return;
+        }
+
+        let has_remaining = missing_all.len() > batch_budget;
+        let batch_targets: Vec<ChunkPos> = missing_all.into_iter().take(batch_budget).collect();
+        let Ok(payloads) = self.instance.chunk_packet_payloads(&batch_targets) else {
+            self.pending_chunk_stream = true;
             return;
         };
-        let _ = self.send_packet(&ChunkBatchStartPacket);
+        if !self.send_packet(&ChunkBatchStartPacket) {
+            self.pending_chunk_stream = true;
+            return;
+        }
         let mut count = 0_i32;
-        for (cpos, bytes) in missing_for_client.into_iter().zip(payloads) {
+        for (cpos, bytes) in batch_targets.into_iter().zip(payloads) {
             if self.send_encoded(bytes) {
                 self.loaded_chunks.insert(cpos);
                 count += 1;
+            } else {
+                break;
             }
         }
-        let _ = self.send_packet(&ChunkBatchFinishedPacket { batch_size: count });
+        let sent_finished = self.send_packet(&ChunkBatchFinishedPacket { batch_size: count });
+        self.pending_chunk_stream = has_remaining || !sent_finished || count == 0;
     }
 
     pub(super) fn sync_window_zero(&mut self) {
@@ -735,9 +759,7 @@ pub(super) fn set_player_game_mode_and_sync(
         });
     }
     if let Some(uuid) = uuid_opt
-        && let Ok(encoded) = encode_packet_payload(&PlayerInfoGameModePacket {
-            entries: vec![(uuid, mode)],
-        })
+        && let Ok(encoded) = encode_packet_payload(&PlayerInfoUpdatePacket::update_game_modes([(uuid, mode)]))
     {
         for p in sim.players.values() {
             let _ = p.send_encoded(encoded.clone());
@@ -869,6 +891,7 @@ fn run_tick_loop(
                         view_distance: effective_vd,
                         instance,
                         loaded_chunks: FxHashSet::default(),
+                        pending_chunk_stream: false,
                         pending_teleport_id: Some(1),
                         next_teleport_id: 2,
                         forced_resource_packs: FxHashSet::default(),
@@ -936,6 +959,12 @@ fn run_tick_loop(
         }
         tick_players_gameplay(&mut sim);
         tick_world_entities(&mut sim, events);
+        for player in sim.players.values_mut() {
+            if player.pending_chunk_stream {
+                let targets = player.chunk_pos.chunks_in_range(player.view_distance);
+                player.stream_chunks(&targets);
+            }
+        }
 
         // 4. TickEnd scheduled tasks + final FIFO command drain
         scheduler_manager.process_tick_end();
@@ -1107,32 +1136,36 @@ fn initialize_joining_player(
     team_manager: &TeamManager,
     recipe_manager: &RecipeManager,
 ) {
-    let all_entries: Vec<PlayerInfoAddEntry> = sim
+    let all_entries: Vec<PlayerInfoEntry> = sim
         .players
         .values()
-        .map(|p| PlayerInfoAddEntry {
-            uuid: p.profile.uuid,
-            username: p.profile.username.clone(),
-            properties: p.profile.properties.clone(),
-            game_mode: p.game_mode,
-            listed: true,
+        .map(|p| {
+            PlayerInfoEntry::add_player(
+                p.profile.uuid,
+                p.profile.username.clone(),
+                p.profile.properties.clone(),
+                p.game_mode,
+                true,
+            )
         })
         .collect();
 
-    let Some(joining_entry) = sim.players.get(pid).map(|p| PlayerInfoAddEntry {
-        uuid: p.profile.uuid,
-        username: p.profile.username.clone(),
-        properties: p.profile.properties.clone(),
-        game_mode: p.game_mode,
-        listed: true,
+    let Some(joining_entry) = sim.players.get(pid).map(|p| {
+        PlayerInfoEntry::add_player(
+            p.profile.uuid,
+            p.profile.username.clone(),
+            p.profile.properties.clone(),
+            p.game_mode,
+            true,
+        )
     }) else {
         return;
     };
 
     // Broadcast PlayerInfoUpdate to existing players BEFORE spawning player entity!
-    if let Ok(new_info_bytes) = encode_packet_payload(&PlayerInfoUpdatePacket {
-        entries: vec![joining_entry],
-    }) {
+    if let Ok(new_info_bytes) =
+        encode_packet_payload(&PlayerInfoUpdatePacket::add_players(vec![joining_entry]))
+    {
         for (other_pid, other) in &sim.players {
             if other_pid != pid {
                 let _ = other.send_encoded(new_info_bytes.clone());
@@ -1208,15 +1241,13 @@ fn initialize_joining_player(
             yaw: spawn_pos.yaw,
             pitch: spawn_pos.pitch,
         });
-        let _ = player.send_packet(&PlayerInfoUpdatePacket {
-            entries: all_entries,
-        });
+        let _ = player.send_packet(&PlayerInfoUpdatePacket::add_players(all_entries));
         let _ = player.send_packet(&PlayerAbilitiesPacket {
             flags: abilities_flags,
             ..PlayerAbilitiesPacket::default()
         });
         let _ = player.send_packet(&HeldItemChangePacket {
-            slot: player.inventory.held_slot() as i8,
+            slot: i32::from(player.inventory.held_slot()),
         });
         player.sync_window_zero();
         let sender_view = player.command_sender(pid);

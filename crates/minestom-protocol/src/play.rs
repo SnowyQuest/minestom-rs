@@ -330,39 +330,60 @@ impl Decode for PlayDisconnectPacket {
     }
 }
 
-/// Game state change reason ordinal in [`ChangeGameStatePacket`] (`0x26`).
+/// Game state change reason ordinal in [`ChangeGameStatePacket`] (`0x26`, `ClientboundGameEventPacket`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(i32)]
+#[repr(u8)]
 pub enum GameStateReason {
     /// `0` — No respawn block available.
     NoRespawnBlock = 0,
-    /// `1` — Stop raining.
-    EndRaining = 1,
-    /// `2` — Start raining.
-    BeginRaining = 2,
+    /// `1` — Start raining (`START_RAINING`).
+    BeginRaining = 1,
+    /// `2` — Stop raining (`STOP_RAINING`).
+    EndRaining = 2,
     /// `3` — Change player game mode.
     ChangeGameMode = 3,
+    /// `4` — Win game (`0.0` credits skipped / `1.0` roll credits).
+    WinGame = 4,
+    /// `5` — Demo screen / control hint event.
+    DemoEvent = 5,
+    /// `6` — Arrow hit player chime sound.
+    PlayArrowHitSound = 6,
     /// `7` — Rain level (`0.0..=1.0`).
     RainLevelChange = 7,
     /// `8` — Thunder level (`0.0..=1.0`).
     ThunderLevelChange = 8,
+    /// `9` — Pufferfish sting sound.
+    PufferFishSting = 9,
+    /// `10` — Elder guardian mining fatigue visual/sound effect.
+    GuardianElderEffect = 10,
+    /// `11` — Immediate respawn setting (`0.0` disabled / `1.0` enabled).
+    ImmediateRespawn = 11,
+    /// `12` — Limited crafting recipe rule (`0.0` disabled / `1.0` enabled).
+    LimitedCrafting = 12,
     /// `13` — Dismiss "Loading terrain..." screen and begin rendering level chunks!
     LevelChunksLoadStart = 13,
 }
 
 impl GameStateReason {
-    const fn from_id(id: i32) -> Result<Self, ProtocolError> {
+    fn from_id(id: u8) -> Result<Self, ProtocolError> {
         match id {
             0 => Ok(Self::NoRespawnBlock),
-            1 => Ok(Self::EndRaining),
-            2 => Ok(Self::BeginRaining),
+            1 => Ok(Self::BeginRaining),
+            2 => Ok(Self::EndRaining),
             3 => Ok(Self::ChangeGameMode),
+            4 => Ok(Self::WinGame),
+            5 => Ok(Self::DemoEvent),
+            6 => Ok(Self::PlayArrowHitSound),
             7 => Ok(Self::RainLevelChange),
             8 => Ok(Self::ThunderLevelChange),
+            9 => Ok(Self::PufferFishSting),
+            10 => Ok(Self::GuardianElderEffect),
+            11 => Ok(Self::ImmediateRespawn),
+            12 => Ok(Self::LimitedCrafting),
             13 => Ok(Self::LevelChunksLoadStart),
             other => Err(ProtocolError::InvalidDiscriminant {
                 type_name: "GameStateReason",
-                value: other,
+                value: i32::from(other),
             }),
         }
     }
@@ -371,7 +392,7 @@ impl GameStateReason {
 /// Clientbound `ChangeGameStatePacket` (`0x26` in [`ConnectionState::Play`]).
 #[derive(Debug, Clone, Copy, PartialEq, PacketMeta)]
 pub struct ChangeGameStatePacket {
-    /// State change reason (`VarInt` in MC 26.2).
+    /// State change reason (`u8` in MC 26.2).
     pub reason: GameStateReason,
     /// Associated parameter (`0.0` for `LevelChunksLoadStart`).
     pub value: f32,
@@ -384,7 +405,7 @@ impl PacketPayload for ChangeGameStatePacket {
 
 impl Encode for ChangeGameStatePacket {
     fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), ProtocolError> {
-        write_var_int(buf, self.reason as i32);
+        buf.put_u8(self.reason as u8);
         self.value.encode(buf)
     }
 }
@@ -392,7 +413,7 @@ impl Encode for ChangeGameStatePacket {
 impl Decode for ChangeGameStatePacket {
     fn decode<B: Buf>(buf: &mut B) -> Result<Self, ProtocolError> {
         Ok(Self {
-            reason: GameStateReason::from_id(read_var_int(buf)?)?,
+            reason: GameStateReason::from_id(u8::decode(buf)?)?,
             value: f32::decode(buf)?,
         })
     }
@@ -699,27 +720,159 @@ impl Decode for PlayerAbilitiesPacket {
     }
 }
 
-/// Clientbound `PlayerInfoUpdatePacket` (`0x46` in [`ConnectionState::Play`]) with common
-/// `ADD_PLAYER | UPDATE_GAME_MODE | UPDATE_LISTED` (`0x0D`) action set.
-#[derive(Debug, Clone, PartialEq, Eq, PacketMeta)]
-pub struct PlayerInfoAddEntry {
+/// Action bitflags inside [`PlayerInfoUpdatePacket`] (`0x46`, `ClientboundPlayerInfoUpdatePacket`).
+pub mod player_info_actions {
+    /// `0x01` — Add player profile (`name` + `properties`).
+    pub const ADD_PLAYER: u8 = 0x01;
+    /// `0x02` — Initialize signed chat session (`RemoteChatSession.Data`).
+    pub const INITIALIZE_CHAT: u8 = 0x02;
+    /// `0x04` — Update active game mode.
+    pub const UPDATE_GAME_MODE: u8 = 0x04;
+    /// `0x08` — Update tablist visibility (`listed`).
+    pub const UPDATE_LISTED: u8 = 0x08;
+    /// `0x10` — Update player ping latency (ms).
+    pub const UPDATE_LATENCY: u8 = 0x10;
+    /// `0x20` — Update tablist custom display name.
+    pub const UPDATE_DISPLAY_NAME: u8 = 0x20;
+    /// `0x40` — Update tablist sort order.
+    pub const UPDATE_LIST_ORDER: u8 = 0x40;
+    /// `0x80` — Update hat model layer visibility (`show_hat`).
+    pub const UPDATE_HAT: u8 = 0x80;
+    /// Common player-join mask (`ADD_PLAYER | UPDATE_GAME_MODE | UPDATE_LISTED`).
+    pub const JOIN_DEFAULT: u8 = ADD_PLAYER | UPDATE_GAME_MODE | UPDATE_LISTED;
+}
+
+/// Optional signed chat session payload inside [`PlayerInfoEntry`] (`RemoteChatSession.Data`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatSessionData {
+    /// Chat session UUID.
+    pub session_id: Uuid,
+    /// Public key expiry timestamp (Unix epoch milliseconds).
+    pub expires_at_millis: i64,
+    /// X.509 RSA public key bytes (max 512 bytes).
+    pub public_key: Vec<u8>,
+    /// Mojang public key signature bytes (max 4096 bytes).
+    pub key_signature: Vec<u8>,
+}
+
+impl Encode for ChatSessionData {
+    fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), ProtocolError> {
+        self.session_id.encode(buf)?;
+        self.expires_at_millis.encode(buf)?;
+        write_byte_array(buf, &self.public_key, 512)?;
+        write_byte_array(buf, &self.key_signature, 4096)
+    }
+}
+
+impl Decode for ChatSessionData {
+    fn decode<B: Buf>(buf: &mut B) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            session_id: Uuid::decode(buf)?,
+            expires_at_millis: i64::decode(buf)?,
+            public_key: read_byte_array(buf, 512)?,
+            key_signature: read_byte_array(buf, 4096)?,
+        })
+    }
+}
+
+/// Entry inside [`PlayerInfoUpdatePacket`] (`0x46` in [`ConnectionState::Play`]).
+///
+/// Only the fields corresponding to bits enabled in `PlayerInfoUpdatePacket::actions` are
+/// serialized/deserialized on the wire in ascending bit order (`0x01..=0x80`).
+#[derive(Debug, Clone, PartialEq, PacketMeta)]
+pub struct PlayerInfoEntry {
     /// Player UUID.
     pub uuid: Uuid,
-    /// Player username (`1..=16`).
+    /// Player username (`1..=16`, used when [`player_info_actions::ADD_PLAYER`] is set).
     pub username: String,
-    /// Skin/profile properties.
+    /// Skin/profile properties (`ADD_PLAYER`).
     pub properties: Vec<ProfileProperty>,
-    /// Active [`GameMode`].
+    /// Optional chat session (`INITIALIZE_CHAT`).
+    pub chat_session: Option<ChatSessionData>,
+    /// Active [`GameMode`] (`UPDATE_GAME_MODE`).
     pub game_mode: GameMode,
-    /// Whether shown in the tablist.
+    /// Whether shown in the tablist (`UPDATE_LISTED`).
     pub listed: bool,
+    /// Ping latency in milliseconds (`UPDATE_LATENCY`).
+    pub latency: i32,
+    /// Optional tablist display name (`UPDATE_DISPLAY_NAME`).
+    pub display_name: Option<Component>,
+    /// Tablist sort priority (`UPDATE_LIST_ORDER`).
+    pub list_order: i32,
+    /// Whether the hat layer renders (`UPDATE_HAT`).
+    pub show_hat: bool,
+}
+
+impl PlayerInfoEntry {
+    /// Creates an entry with defaults for `uuid`, suitable for partial updates.
+    #[must_use]
+    pub const fn for_uuid(uuid: Uuid) -> Self {
+        Self {
+            uuid,
+            username: String::new(),
+            properties: Vec::new(),
+            chat_session: None,
+            game_mode: GameMode::Survival,
+            listed: false,
+            latency: 0,
+            display_name: None,
+            list_order: 0,
+            show_hat: false,
+        }
+    }
+
+    /// Creates a join/tablist entry carrying profile, game mode, and `listed` state.
+    #[must_use]
+    pub fn add_player(
+        uuid: Uuid,
+        username: String,
+        properties: Vec<ProfileProperty>,
+        game_mode: GameMode,
+        listed: bool,
+    ) -> Self {
+        Self {
+            username,
+            properties,
+            game_mode,
+            listed,
+            ..Self::for_uuid(uuid)
+        }
+    }
 }
 
 /// Clientbound `PlayerInfoUpdatePacket` (`0x46` in [`ConnectionState::Play`]).
-#[derive(Debug, Clone, PartialEq, Eq, PacketMeta)]
+#[derive(Debug, Clone, PartialEq, PacketMeta)]
 pub struct PlayerInfoUpdatePacket {
-    /// Players to add/update in the tablist (`actions = 0x0D`: `ADD_PLAYER | UPDATE_GAME_MODE | UPDATE_LISTED`).
-    pub entries: Vec<PlayerInfoAddEntry>,
+    /// Bitmask of enabled [`player_info_actions`] (`FixedBitSet(8)` on wire).
+    pub actions: u8,
+    /// Player entries to add or update.
+    pub entries: Vec<PlayerInfoEntry>,
+}
+
+impl PlayerInfoUpdatePacket {
+    /// Builds a [`player_info_actions::JOIN_DEFAULT`] (`0x0D`) player-info packet.
+    #[must_use]
+    pub const fn add_players(entries: Vec<PlayerInfoEntry>) -> Self {
+        Self {
+            actions: player_info_actions::JOIN_DEFAULT,
+            entries,
+        }
+    }
+
+    /// Builds an [`player_info_actions::UPDATE_GAME_MODE`] (`0x04`) packet.
+    #[must_use]
+    pub fn update_game_modes(updates: impl IntoIterator<Item = (Uuid, GameMode)>) -> Self {
+        Self {
+            actions: player_info_actions::UPDATE_GAME_MODE,
+            entries: updates
+                .into_iter()
+                .map(|(uuid, game_mode)| PlayerInfoEntry {
+                    game_mode,
+                    ..PlayerInfoEntry::for_uuid(uuid)
+                })
+                .collect(),
+        }
+    }
 }
 
 impl PacketPayload for PlayerInfoUpdatePacket {
@@ -729,15 +882,35 @@ impl PacketPayload for PlayerInfoUpdatePacket {
 
 impl Encode for PlayerInfoUpdatePacket {
     fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), ProtocolError> {
-        // Bit 0 (ADD_PLAYER = 0x01) | Bit 2 (UPDATE_GAME_MODE = 0x04) | Bit 3 (UPDATE_LISTED = 0x08) = 0x0D
-        buf.put_u8(0x0D);
+        buf.put_u8(self.actions);
         write_var_int(buf, self.entries.len() as i32);
         for e in &self.entries {
             e.uuid.encode(buf)?;
-            write_string(buf, &e.username, 16)?;
-            write_prefixed_vec(buf, &e.properties, 16)?;
-            write_var_int(buf, e.game_mode as i32);
-            e.listed.encode(buf)?;
+            if (self.actions & player_info_actions::ADD_PLAYER) != 0 {
+                write_string(buf, &e.username, 16)?;
+                write_prefixed_vec(buf, &e.properties, 16)?;
+            }
+            if (self.actions & player_info_actions::INITIALIZE_CHAT) != 0 {
+                e.chat_session.encode(buf)?;
+            }
+            if (self.actions & player_info_actions::UPDATE_GAME_MODE) != 0 {
+                write_var_int(buf, e.game_mode as i32);
+            }
+            if (self.actions & player_info_actions::UPDATE_LISTED) != 0 {
+                e.listed.encode(buf)?;
+            }
+            if (self.actions & player_info_actions::UPDATE_LATENCY) != 0 {
+                write_var_int(buf, e.latency);
+            }
+            if (self.actions & player_info_actions::UPDATE_DISPLAY_NAME) != 0 {
+                e.display_name.encode(buf)?;
+            }
+            if (self.actions & player_info_actions::UPDATE_LIST_ORDER) != 0 {
+                write_var_int(buf, e.list_order);
+            }
+            if (self.actions & player_info_actions::UPDATE_HAT) != 0 {
+                e.show_hat.encode(buf)?;
+            }
         }
         Ok(())
     }
@@ -745,13 +918,7 @@ impl Encode for PlayerInfoUpdatePacket {
 
 impl Decode for PlayerInfoUpdatePacket {
     fn decode<B: Buf>(buf: &mut B) -> Result<Self, ProtocolError> {
-        let mask = u8::decode(buf)?;
-        if mask != 0x0D {
-            return Err(ProtocolError::InvalidDiscriminant {
-                type_name: "PlayerInfoUpdateActions",
-                value: i32::from(mask),
-            });
-        }
+        let actions = u8::decode(buf)?;
         let count = read_var_int(buf)?;
         if !(0..=1024).contains(&count) {
             return Err(ProtocolError::InvalidLength {
@@ -762,69 +929,35 @@ impl Decode for PlayerInfoUpdatePacket {
         let mut entries = Vec::with_capacity((count as usize).min(buf.remaining()));
         for _ in 0..count {
             let uuid = Uuid::decode(buf)?;
-            let username = read_string(buf, 16)?;
-            let properties = read_prefixed_vec(buf, 16)?;
-            let game_mode = GameMode::from_id(read_var_int(buf)?)?;
-            let listed = bool::decode(buf)?;
-            entries.push(PlayerInfoAddEntry {
-                uuid,
-                username,
-                properties,
-                game_mode,
-                listed,
-            });
+            let mut entry = PlayerInfoEntry::for_uuid(uuid);
+            if (actions & player_info_actions::ADD_PLAYER) != 0 {
+                entry.username = read_string(buf, 16)?;
+                entry.properties = read_prefixed_vec(buf, 16)?;
+            }
+            if (actions & player_info_actions::INITIALIZE_CHAT) != 0 {
+                entry.chat_session = Option::<ChatSessionData>::decode(buf)?;
+            }
+            if (actions & player_info_actions::UPDATE_GAME_MODE) != 0 {
+                entry.game_mode = GameMode::from_id(read_var_int(buf)?)?;
+            }
+            if (actions & player_info_actions::UPDATE_LISTED) != 0 {
+                entry.listed = bool::decode(buf)?;
+            }
+            if (actions & player_info_actions::UPDATE_LATENCY) != 0 {
+                entry.latency = read_var_int(buf)?;
+            }
+            if (actions & player_info_actions::UPDATE_DISPLAY_NAME) != 0 {
+                entry.display_name = Option::<Component>::decode(buf)?;
+            }
+            if (actions & player_info_actions::UPDATE_LIST_ORDER) != 0 {
+                entry.list_order = read_var_int(buf)?;
+            }
+            if (actions & player_info_actions::UPDATE_HAT) != 0 {
+                entry.show_hat = bool::decode(buf)?;
+            }
+            entries.push(entry);
         }
-        Ok(Self { entries })
-    }
-}
-
-/// Clientbound `PlayerInfoGameModePacket` (`0x46` in [`ConnectionState::Play`], action mask `0x04` = `UPDATE_GAME_MODE`).
-#[derive(Debug, Clone, PartialEq, Eq, PacketMeta)]
-pub struct PlayerInfoGameModePacket {
-    /// `(player_uuid, new_game_mode)` updates.
-    pub entries: Vec<(Uuid, GameMode)>,
-}
-
-impl PacketPayload for PlayerInfoGameModePacket {
-    const PACKET_ID: i32 = 0x46;
-    const STATE: ConnectionState = ConnectionState::Play;
-}
-
-impl Encode for PlayerInfoGameModePacket {
-    fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), ProtocolError> {
-        buf.put_u8(0x04);
-        write_var_int(buf, self.entries.len() as i32);
-        for &(uuid, gm) in &self.entries {
-            uuid.encode(buf)?;
-            write_var_int(buf, gm as i32);
-        }
-        Ok(())
-    }
-}
-
-impl Decode for PlayerInfoGameModePacket {
-    fn decode<B: Buf>(buf: &mut B) -> Result<Self, ProtocolError> {
-        let mask = u8::decode(buf)?;
-        if mask != 0x04 {
-            return Err(ProtocolError::InvalidDiscriminant {
-                type_name: "PlayerInfoUpdateActions",
-                value: i32::from(mask),
-            });
-        }
-        let count = read_var_int(buf)?;
-        if !(0..=1024).contains(&count) {
-            return Err(ProtocolError::InvalidLength {
-                len: count,
-                max: 1024,
-            });
-        }
-        let mut entries = Vec::with_capacity((count as usize).min(buf.remaining()));
-        for _ in 0..count {
-            let uuid = Uuid::decode(buf)?;
-            let gm = GameMode::from_id(read_var_int(buf)?)?;
-            entries.push((uuid, gm));
-        }
-        Ok(Self { entries })
+        Ok(Self { actions, entries })
     }
 }
 
@@ -1794,6 +1927,109 @@ mod tests {
         let mut b7 = encode_packet_payload(&cs).unwrap();
         assert_eq!(read_var_int(&mut b7).unwrap(), 0x0C);
         assert_eq!(decode_packet_exact::<ClientStatusPacket>(b7).unwrap(), cs);
+
+        // Vanilla 26.2 ClientboundGameEventPacket (`0x26`): u8 event ID (`BeginRaining=1`, `EndRaining=2`) + f32.
+        let rain_start = ChangeGameStatePacket {
+            reason: GameStateReason::BeginRaining,
+            value: 0.0,
+        };
+        let rain_start_wire = encode_packet_payload(&rain_start).unwrap();
+        assert_eq!(rain_start_wire.as_ref(), &[0x26, 0x01, 0, 0, 0, 0]);
+        assert_eq!(
+            decode_packet_exact::<ChangeGameStatePacket>(rain_start_wire.slice(1..)).unwrap(),
+            rain_start
+        );
+
+        let rain_stop = ChangeGameStatePacket {
+            reason: GameStateReason::EndRaining,
+            value: 0.0,
+        };
+        let rain_stop_wire = encode_packet_payload(&rain_stop).unwrap();
+        assert_eq!(rain_stop_wire.as_ref(), &[0x26, 0x02, 0, 0, 0, 0]);
+        assert_eq!(
+            decode_packet_exact::<ChangeGameStatePacket>(rain_stop_wire.slice(1..)).unwrap(),
+            rain_stop
+        );
+
+        for raw_reason in 0_u8..=13 {
+            let reason = GameStateReason::from_id(raw_reason).unwrap();
+            let pkt = ChangeGameStatePacket { reason, value: 1.0 };
+            let wire = encode_packet_payload(&pkt).unwrap();
+            assert_eq!(wire[1], raw_reason);
+            assert_eq!(
+                decode_packet_exact::<ChangeGameStatePacket>(wire.slice(1..)).unwrap(),
+                pkt
+            );
+        }
+
+        // Vanilla 26.2 ClientboundPlayerInfoUpdatePacket (`0x46`): all 8 action bits supported.
+        let alice = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+        let gm_only = PlayerInfoUpdatePacket::update_game_modes([(alice, GameMode::Spectator)]);
+        let gm_wire = encode_packet_payload(&gm_only).unwrap();
+        assert_eq!(gm_wire[0], 0x46);
+        assert_eq!(gm_wire[1], player_info_actions::UPDATE_GAME_MODE);
+        assert_eq!(gm_wire[2], 0x01); // 1 entry
+        assert_eq!(gm_wire[19], 3); // GameMode::Spectator
+        assert_eq!(
+            decode_packet_exact::<PlayerInfoUpdatePacket>(gm_wire.slice(1..)).unwrap(),
+            gm_only
+        );
+
+        let full_entry = PlayerInfoEntry {
+            uuid: alice,
+            username: "Alice".to_owned(),
+            properties: vec![ProfileProperty {
+                name: "textures".to_owned(),
+                value: "abc".to_owned(),
+                signature: Some("sig".to_owned()),
+            }],
+            chat_session: Some(ChatSessionData {
+                session_id: Uuid::from_u128(0xABCD),
+                expires_at_millis: 1_750_000_000_000,
+                public_key: vec![1, 2, 3, 4],
+                key_signature: vec![5, 6, 7],
+            }),
+            game_mode: GameMode::Adventure,
+            listed: true,
+            latency: 42,
+            display_name: Some(Component::text("[VIP] Alice")),
+            list_order: 10,
+            show_hat: true,
+        };
+        let all_actions = player_info_actions::ADD_PLAYER
+            | player_info_actions::INITIALIZE_CHAT
+            | player_info_actions::UPDATE_GAME_MODE
+            | player_info_actions::UPDATE_LISTED
+            | player_info_actions::UPDATE_LATENCY
+            | player_info_actions::UPDATE_DISPLAY_NAME
+            | player_info_actions::UPDATE_LIST_ORDER
+            | player_info_actions::UPDATE_HAT;
+        let full_info = PlayerInfoUpdatePacket {
+            actions: all_actions,
+            entries: vec![full_entry],
+        };
+        let mut full_wire = encode_packet_payload(&full_info).unwrap();
+        assert_eq!(read_var_int(&mut full_wire).unwrap(), 0x46);
+        assert_eq!(full_wire[0], 0xFF);
+        assert_eq!(
+            decode_packet_exact::<PlayerInfoUpdatePacket>(full_wire).unwrap(),
+            full_info
+        );
+
+        let display_only = PlayerInfoUpdatePacket {
+            actions: player_info_actions::UPDATE_DISPLAY_NAME,
+            entries: vec![PlayerInfoEntry {
+                display_name: Some(Component::text("Custom")),
+                ..PlayerInfoEntry::for_uuid(alice)
+            }],
+        };
+        let mut disp_wire = encode_packet_payload(&display_only).unwrap();
+        assert_eq!(read_var_int(&mut disp_wire).unwrap(), 0x46);
+        assert_eq!(disp_wire[0], 0x20);
+        assert_eq!(
+            decode_packet_exact::<PlayerInfoUpdatePacket>(disp_wire).unwrap(),
+            display_only
+        );
     }
 
     proptest! {
@@ -1810,6 +2046,8 @@ mod tests {
             let _ = decode_packet_exact::<WorldBorderLerpSizePacket>(b.clone());
             let _ = decode_packet_exact::<SetTimePacket>(b.clone());
             let _ = decode_packet_exact::<RespawnPacket>(b.clone());
+            let _ = decode_packet_exact::<PlayerInfoUpdatePacket>(b.clone());
+            let _ = decode_packet_exact::<ChangeGameStatePacket>(b.clone());
             let _ = decode_packet_exact::<ClientStatusPacket>(b);
         }
     }

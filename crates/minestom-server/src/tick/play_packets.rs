@@ -35,9 +35,10 @@ use minestom_protocol::inventory::{
     OpenWindowPacket,
 };
 use minestom_protocol::play::{
-    ClientPlayKeepAlivePacket, ClientPlayerPositionAndRotationPacket, ClientPlayerPositionPacket,
-    ClientPlayerRotationPacket, ClientStatusAction, ClientStatusPacket,
-    ClientTeleportConfirmPacket, PlayDisconnectPacket,
+    ClientChunkBatchReceivedPacket, ClientPlayKeepAlivePacket, ClientPlayerLoadedPacket,
+    ClientPlayerPositionAndRotationPacket, ClientPlayerPositionPacket,
+    ClientPlayerPositionStatusPacket, ClientPlayerRotationPacket, ClientStatusAction,
+    ClientStatusPacket, ClientTeleportConfirmPacket, ClientTickEndPacket, PlayDisconnectPacket,
 };
 use minestom_protocol::ui_media::{ClientResourcePackStatusPacket, ResourcePackStatus};
 use minestom_protocol::{
@@ -670,6 +671,25 @@ pub(super) fn handle_play_packet(
         }
         ClientUseItemPacket::PACKET_ID => {
             decode_packet_exact::<ClientUseItemPacket>(frame.payload).is_ok()
+        }
+        ClientChunkBatchReceivedPacket::PACKET_ID => {
+            decode_packet_exact::<ClientChunkBatchReceivedPacket>(frame.payload).is_ok()
+        }
+        ClientTickEndPacket::PACKET_ID => {
+            decode_packet_exact::<ClientTickEndPacket>(frame.payload).is_ok()
+        }
+        ClientPlayerLoadedPacket::PACKET_ID => {
+            decode_packet_exact::<ClientPlayerLoadedPacket>(frame.payload).is_ok()
+        }
+        ClientPlayerPositionStatusPacket::PACKET_ID => {
+            let Ok(pkt) = decode_packet_exact::<ClientPlayerPositionStatusPacket>(frame.payload)
+            else {
+                return false;
+            };
+            if let Some(cur) = sim.players.get(pid).map(|p| p.position) {
+                process_movement(pid, sim, events, cur, (pkt.flags & 0x01) != 0);
+            }
+            true
         }
         _ => true,
     }

@@ -974,14 +974,12 @@ impl Decode for SpawnEntityPacket {
     }
 }
 
-/// Animation kind inside [`EntityAnimationPacket`].
+/// Animation kind inside [`EntityAnimationPacket`] (`ClientboundAnimatePacket`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(i32)]
+#[repr(u8)]
 pub enum EntityAnimation {
     /// `0` — Swing main hand.
     SwingMainArm = 0,
-    /// `1` — Damage tilt.
-    TakeDamage = 1,
     /// `2` — Leave bed.
     LeaveBed = 2,
     /// `3` — Swing off-hand.
@@ -993,17 +991,16 @@ pub enum EntityAnimation {
 }
 
 impl EntityAnimation {
-    const fn from_id(id: i32) -> Result<Self, ProtocolError> {
+    fn from_id(id: u8) -> Result<Self, ProtocolError> {
         match id {
             0 => Ok(Self::SwingMainArm),
-            1 => Ok(Self::TakeDamage),
             2 => Ok(Self::LeaveBed),
             3 => Ok(Self::SwingOffHand),
             4 => Ok(Self::CriticalEffect),
             5 => Ok(Self::MagicalCriticalEffect),
             other => Err(ProtocolError::InvalidDiscriminant {
                 type_name: "EntityAnimation",
-                value: other,
+                value: i32::from(other),
             }),
         }
     }
@@ -1014,7 +1011,7 @@ impl EntityAnimation {
 pub struct EntityAnimationPacket {
     /// Animated entity ID.
     pub entity_id: i32,
-    /// Animation variant.
+    /// Animation variant (`u8` in MC 26.2).
     pub animation: EntityAnimation,
 }
 
@@ -1026,7 +1023,7 @@ impl PacketPayload for EntityAnimationPacket {
 impl Encode for EntityAnimationPacket {
     fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), ProtocolError> {
         write_var_int(buf, self.entity_id);
-        write_var_int(buf, self.animation as i32);
+        buf.put_u8(self.animation as u8);
         Ok(())
     }
 }
@@ -1035,7 +1032,7 @@ impl Decode for EntityAnimationPacket {
     fn decode<B: Buf>(buf: &mut B) -> Result<Self, ProtocolError> {
         Ok(Self {
             entity_id: read_var_int(buf)?,
-            animation: EntityAnimation::from_id(read_var_int(buf)?)?,
+            animation: EntityAnimation::from_id(u8::decode(buf)?)?,
         })
     }
 }
@@ -2019,6 +2016,23 @@ mod tests {
         assert_eq!(
             decode_packet_exact::<RemoveEntityEffectPacket>(rb).unwrap(),
             rem
+        );
+
+        // Vanilla 26.2 ClientboundAnimatePacket (`0x02`) writes action as unsigned byte (no TakeDamage=1).
+        let anim = EntityAnimationPacket {
+            entity_id: 12,
+            animation: EntityAnimation::CriticalEffect,
+        };
+        let anim_wire = encode_packet_payload(&anim).unwrap();
+        assert_eq!(anim_wire.as_ref(), &[0x02, 12, 4]);
+        let mut anim_body = anim_wire.slice(1..);
+        assert_eq!(
+            decode_packet_exact::<EntityAnimationPacket>(anim_body.split_off(0)).unwrap(),
+            anim
+        );
+        assert!(
+            decode_packet_exact::<EntityAnimationPacket>(bytes::Bytes::from_static(&[12, 1]))
+                .is_err()
         );
     }
 
