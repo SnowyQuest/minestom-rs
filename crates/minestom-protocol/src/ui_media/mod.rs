@@ -119,6 +119,46 @@ mod tests {
         assert_eq!(read_var_int(&mut pb).unwrap(), 0x2F);
         assert_eq!(decode_packet_exact::<ParticlePacket>(pb).unwrap(), part);
 
+        // ParticleData::Item (ID 54) must use ItemStackTemplate order: `item_id` before `count`.
+        let item_part = ParticlePacket {
+            particle_id: minestom_data::generated::particles::ITEM,
+            data: ParticleData::Item(ItemStack::of(Material::DIAMOND, 3)),
+            override_limiter: false,
+            long_distance: false,
+            position: Vec3::ZERO,
+            offset: (0.0, 0.0, 0.0),
+            max_speed: 0.0,
+            particle_count: 1,
+        };
+        let mut ip_wire = encode_packet_payload(&item_part).unwrap();
+        assert_eq!(read_var_int(&mut ip_wire).unwrap(), 0x2F);
+        let ip_body = ip_wire.clone();
+        let mut tmpl = bytes::BytesMut::new();
+        crate::inventory::encode_item_stack_template(&mut tmpl, &ItemStack::of(Material::DIAMOND, 3))
+            .unwrap();
+        assert!(
+            ip_wire.ends_with(tmpl.as_ref()),
+            "ParticleData::Item must encode ItemStackTemplate bytes (`item_id` before `count`)"
+        );
+        assert_eq!(
+            decode_packet_exact::<ParticlePacket>(ip_body).unwrap(),
+            item_part
+        );
+
+        // DisplayScoreboardPacket (`0x62`) must encode `position` as VarInt (`DisplaySlot`).
+        let disp = DisplayScoreboardPacket {
+            position: 1,
+            score_name: "sb-1".to_owned(),
+        };
+        let mut dp_wire = encode_packet_payload(&disp).unwrap();
+        assert_eq!(read_var_int(&mut dp_wire).unwrap(), 0x62);
+        let dp_body = dp_wire.clone();
+        assert_eq!(read_var_int(&mut dp_wire).unwrap(), 1);
+        assert_eq!(
+            decode_packet_exact::<DisplayScoreboardPacket>(dp_body).unwrap(),
+            disp
+        );
+
         let snd = SoundEffectPacket::at(
             SoundHolder::Builtin(SoundEvent::ENTITY_PLAYER_LEVELUP.id()),
             SoundSource::Master,

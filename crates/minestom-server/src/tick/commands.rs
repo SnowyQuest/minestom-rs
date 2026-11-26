@@ -672,7 +672,7 @@ fn handle_block_command(sim: &WorldSimState, cmd: WorldBlockCommand) {
                     &BlockEntityDataPacket {
                         position,
                         block_entity_type: i32::from(be_id),
-                        data: nbt,
+                        data: nbt.unwrap_or_default(),
                     },
                 );
             }

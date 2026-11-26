@@ -10,6 +10,7 @@ use minestom_macros::PacketMeta;
 use minestom_text::Component;
 use uuid::Uuid;
 
+use crate::inventory::{decode_item_stack_template, encode_item_stack_template};
 use crate::{
     ConnectionState, DEFAULT_MAX_STRING_CHARS, Decode, Encode, PacketPayload, ProtocolError,
     read_string, read_var_int, write_string, write_var_int,
@@ -149,7 +150,7 @@ pub(crate) fn encode_particle_data<B: BufMut>(
             i.encode(buf)?;
             f.encode(buf)
         }
-        ParticleData::Item(stack) => stack.encode(buf),
+        ParticleData::Item(stack) => encode_item_stack_template(buf, stack),
         ParticleData::Trail {
             target,
             rgb,
@@ -218,7 +219,7 @@ pub(crate) fn decode_particle_data<B: Buf>(
             scale: f32::decode(buf)?,
         },
         28 | 43 | 49 => ParticleData::ArgbColor(i32::decode(buf)?),
-        54 => ParticleData::Item(ItemStack::decode(buf)?),
+        54 => ParticleData::Item(decode_item_stack_template(buf)?),
         55 => match read_var_int(buf)? {
             0 => ParticleData::VibrationBlock {
                 block_pos: BlockVec::decode(buf)?,

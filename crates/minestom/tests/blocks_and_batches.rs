@@ -353,9 +353,8 @@ async fn placing_breaking_block_entities_handlers_tags_and_batches_sync_across_c
         if f.packet_id == BlockEntityDataPacket::PACKET_ID {
             let be = decode_packet_exact::<BlockEntityDataPacket>(f.payload).unwrap();
             if be.position == BlockVec::new(5, 40, 5) {
-                let nbt = be.data.unwrap();
                 assert_eq!(
-                    nbt.get("CustomName"),
+                    be.data.get("CustomName"),
                     Some(&NbtTag::String("LootBox".to_owned()))
                 );
                 observer_saw_chest_nbt = true;

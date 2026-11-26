@@ -23,7 +23,6 @@ use minestom_protocol::chat_command::{
     ClientChatMessagePacket, ClientCommandChatPacket, ClientSignedCommandChatPacket,
     ClientTabCompletePacket, SystemChatPacket, TabCompletePacket,
 };
-use minestom_protocol::config::ClientSettingsPacket;
 use minestom_protocol::entity::{
     ClientAnimationPacket, ClientAttackPacket, ClientEntityAction, ClientEntityActionPacket,
     ClientInputPacket, ClientInteractEntityPacket, EntityAnimation, EntityAnimationPacket,
@@ -35,8 +34,8 @@ use minestom_protocol::inventory::{
     OpenWindowPacket,
 };
 use minestom_protocol::play::{
-    ClientChunkBatchReceivedPacket, ClientPlayKeepAlivePacket, ClientPlayerLoadedPacket,
-    ClientPlayerPositionAndRotationPacket, ClientPlayerPositionPacket,
+    ClientChunkBatchReceivedPacket, ClientPlayKeepAlivePacket, ClientPlaySettingsPacket,
+    ClientPlayerLoadedPacket, ClientPlayerPositionAndRotationPacket, ClientPlayerPositionPacket,
     ClientPlayerPositionStatusPacket, ClientPlayerRotationPacket, ClientStatusAction,
     ClientStatusPacket, ClientTeleportConfirmPacket, ClientTickEndPacket, PlayDisconnectPacket,
 };
@@ -182,8 +181,6 @@ pub(super) fn handle_play_packet(
     next_entity_id: &AtomicI32,
     frame: RawPacketFrame,
 ) -> bool {
-    const PLAY_CLIENT_SETTINGS_ID: i32 = 0x0E;
-
     match frame.packet_id {
         ClientTeleportConfirmPacket::PACKET_ID => {
             let Ok(pkt) = decode_packet_exact::<ClientTeleportConfirmPacket>(frame.payload) else {
@@ -314,8 +311,10 @@ pub(super) fn handle_play_packet(
             }
             true
         }
-        PLAY_CLIENT_SETTINGS_ID => {
-            let Ok(settings) = decode_packet_exact::<ClientSettingsPacket>(frame.payload) else {
+        ClientPlaySettingsPacket::PACKET_ID => {
+            let Ok(ClientPlaySettingsPacket(settings)) =
+                decode_packet_exact::<ClientPlaySettingsPacket>(frame.payload)
+            else {
                 return false;
             };
             if let Some(p) = sim.players.get_mut(pid) {

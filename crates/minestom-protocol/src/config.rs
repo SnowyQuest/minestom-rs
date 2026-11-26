@@ -259,6 +259,12 @@ impl PacketPayload for ConfigPluginMessagePacket {
 
 impl Encode for ConfigPluginMessagePacket {
     fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), ProtocolError> {
+        if self.data.len() > 1_048_576 {
+            return Err(ProtocolError::InvalidLength {
+                len: self.data.len() as i32,
+                max: 1_048_576,
+            });
+        }
         write_string(buf, &self.channel, DEFAULT_MAX_STRING_CHARS)?;
         buf.put_slice(&self.data);
         Ok(())
@@ -268,7 +274,14 @@ impl Encode for ConfigPluginMessagePacket {
 impl Decode for ConfigPluginMessagePacket {
     fn decode<B: Buf>(buf: &mut B) -> Result<Self, ProtocolError> {
         let channel = read_string(buf, DEFAULT_MAX_STRING_CHARS)?;
-        let mut data = vec![0_u8; buf.remaining()];
+        let rem = buf.remaining();
+        if rem > 1_048_576 {
+            return Err(ProtocolError::InvalidLength {
+                len: rem as i32,
+                max: 1_048_576,
+            });
+        }
+        let mut data = vec![0_u8; rem];
         buf.copy_to_slice(&mut data);
         Ok(Self { channel, data })
     }
@@ -653,6 +666,12 @@ mod tests {
         // Configuration ShowDialogPacket uses CONTEXT_FREE_STREAM_CODEC: first byte must be NBT TAG_Compound (0x0A), NOT VarInt(0)!
         assert_eq!(dlg_wire[0], 0x0A);
         assert_eq!(decode_packet_exact::<ConfigShowDialogPacket>(dlg_wire).unwrap(), dlg);
+
+        let oversized_plugin = ConfigPluginMessagePacket {
+            channel: "minecraft:brand".to_owned(),
+            data: vec![0_u8; 1_048_577],
+        };
+        assert!(encode_packet_payload(&oversized_plugin).is_err());
     }
 
     proptest! {

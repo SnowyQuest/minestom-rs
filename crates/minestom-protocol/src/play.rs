@@ -9,6 +9,7 @@ use minestom_nbt::NbtTag;
 use minestom_text::Component;
 use uuid::Uuid;
 
+use crate::config::ClientSettingsPacket;
 use crate::login::ProfileProperty;
 use crate::{
     ConnectionState, DEFAULT_MAX_STRING_CHARS, Decode, Encode, PacketPayload, ProtocolError,
@@ -1829,6 +1830,40 @@ impl Decode for ClientStatusPacket {
     }
 }
 
+/// Serverbound `ClientPlaySettingsPacket` (`0x0E` in [`ConnectionState::Play`],
+/// `CommonPacketTypes.SERVERBOUND_CLIENT_INFORMATION`).
+#[derive(Debug, Clone, PartialEq, Eq, PacketMeta)]
+pub struct ClientPlaySettingsPacket(pub ClientSettingsPacket);
+
+impl From<ClientSettingsPacket> for ClientPlaySettingsPacket {
+    fn from(value: ClientSettingsPacket) -> Self {
+        Self(value)
+    }
+}
+
+impl From<ClientPlaySettingsPacket> for ClientSettingsPacket {
+    fn from(value: ClientPlaySettingsPacket) -> Self {
+        value.0
+    }
+}
+
+impl PacketPayload for ClientPlaySettingsPacket {
+    const PACKET_ID: i32 = 0x0E;
+    const STATE: ConnectionState = ConnectionState::Play;
+}
+
+impl Encode for ClientPlaySettingsPacket {
+    fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), ProtocolError> {
+        self.0.encode(buf)
+    }
+}
+
+impl Decode for ClientPlaySettingsPacket {
+    fn decode<B: Buf>(buf: &mut B) -> Result<Self, ProtocolError> {
+        ClientSettingsPacket::decode(buf).map(Self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -2029,6 +2064,24 @@ mod tests {
         assert_eq!(
             decode_packet_exact::<PlayerInfoUpdatePacket>(disp_wire).unwrap(),
             display_only
+        );
+
+        let play_settings = ClientPlaySettingsPacket(ClientSettingsPacket {
+            locale: "en_us".to_owned(),
+            view_distance: 10,
+            chat_mode: 0,
+            chat_colors: true,
+            displayed_skin_parts: 0x7F,
+            main_hand: minestom_core::MainHand::Right,
+            enable_text_filtering: false,
+            allow_server_listings: true,
+            particle_setting: 0,
+        });
+        let ps_wire = encode_packet_payload(&play_settings).unwrap();
+        assert_eq!(ps_wire[0], 0x0E);
+        assert_eq!(
+            decode_packet_exact::<ClientPlaySettingsPacket>(ps_wire.slice(1..)).unwrap(),
+            play_settings
         );
     }
 

@@ -273,7 +273,7 @@ pub(super) fn process_block_digging(
             let _ = player.send_packet(&BlockEntityDataPacket {
                 position: pkt.position,
                 block_entity_type: i32::from(be_id),
-                data: instance.get_block_nbt(pkt.position),
+                data: instance.get_block_nbt(pkt.position).unwrap_or_default(),
             });
         }
         return;
@@ -585,7 +585,7 @@ pub(super) fn process_block_placement(
             &BlockEntityDataPacket {
                 position: place_pos,
                 block_entity_type: i32::from(be_id),
-                data: ev.block_nbt,
+                data: ev.block_nbt.unwrap_or_default(),
             },
         );
     }
