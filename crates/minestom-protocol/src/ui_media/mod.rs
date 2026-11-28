@@ -119,6 +119,46 @@ mod tests {
         assert_eq!(read_var_int(&mut pb).unwrap(), 0x2F);
         assert_eq!(decode_packet_exact::<ParticlePacket>(pb).unwrap(), part);
 
+        // ParticleData::Item (ID 54) must use ItemStackTemplate order: `item_id` before `count`.
+        let item_part = ParticlePacket {
+            particle_id: minestom_data::generated::particles::ITEM,
+            data: ParticleData::Item(ItemStack::of(Material::DIAMOND, 3)),
+            override_limiter: false,
+            long_distance: false,
+            position: Vec3::ZERO,
+            offset: (0.0, 0.0, 0.0),
+            max_speed: 0.0,
+            particle_count: 1,
+        };
+        let mut ip_wire = encode_packet_payload(&item_part).unwrap();
+        assert_eq!(read_var_int(&mut ip_wire).unwrap(), 0x2F);
+        let ip_body = ip_wire.clone();
+        let mut tmpl = bytes::BytesMut::new();
+        crate::inventory::encode_item_stack_template(&mut tmpl, &ItemStack::of(Material::DIAMOND, 3))
+            .unwrap();
+        assert!(
+            ip_wire.ends_with(tmpl.as_ref()),
+            "ParticleData::Item must encode ItemStackTemplate bytes (`item_id` before `count`)"
+        );
+        assert_eq!(
+            decode_packet_exact::<ParticlePacket>(ip_body).unwrap(),
+            item_part
+        );
+
+        // DisplayScoreboardPacket (`0x62`) must encode `position` as VarInt (`DisplaySlot`).
+        let disp = DisplayScoreboardPacket {
+            position: 1,
+            score_name: "sb-1".to_owned(),
+        };
+        let mut dp_wire = encode_packet_payload(&disp).unwrap();
+        assert_eq!(read_var_int(&mut dp_wire).unwrap(), 0x62);
+        let dp_body = dp_wire.clone();
+        assert_eq!(read_var_int(&mut dp_wire).unwrap(), 1);
+        assert_eq!(
+            decode_packet_exact::<DisplayScoreboardPacket>(dp_body).unwrap(),
+            disp
+        );
+
         let snd = SoundEffectPacket::at(
             SoundHolder::Builtin(SoundEvent::ENTITY_PLAYER_LEVELUP.id()),
             SoundSource::Master,
@@ -148,6 +188,69 @@ mod tests {
         assert_eq!(
             decode_packet_exact::<DeclareRecipesPacket>(rec_b).unwrap(),
             recipes
+        );
+
+        // Verify ItemStackTemplate wire order inside DeclareRecipesPacket (`0x85`) & AdvancementsPacket (`0x82`):
+        // item_id VarInt MUST precede count VarInt!
+        let recipe_golden = DeclareRecipesPacket {
+            item_properties: BTreeMap::new(),
+            stonecutter_recipes: vec![StonecutterRecipeEntry {
+                input_item_ids: vec![Material::COBBLESTONE.id()],
+                result: ItemStack::of(Material::STONE, 5),
+            }],
+        };
+        let mut r_wire = encode_packet_payload(&recipe_golden).unwrap();
+        assert_eq!(read_var_int(&mut r_wire).unwrap(), 0x85);
+        assert_eq!(read_var_int(&mut r_wire).unwrap(), 0); // item_properties len
+        assert_eq!(read_var_int(&mut r_wire).unwrap(), 1); // stonecutter_recipes len
+        assert_eq!(read_var_int(&mut r_wire).unwrap(), 2); // HolderSet len + 1
+        assert_eq!(read_var_int(&mut r_wire).unwrap(), Material::COBBLESTONE.id() as i32);
+        assert_eq!(read_var_int(&mut r_wire).unwrap(), 5); // SlotDisplay::ItemStack
+        assert_eq!(read_var_int(&mut r_wire).unwrap(), Material::STONE.id() as i32);
+        assert_eq!(read_var_int(&mut r_wire).unwrap(), 5); // count AFTER item_id
+        assert_eq!(read_var_int(&mut r_wire).unwrap(), 0); // added components
+        assert_eq!(read_var_int(&mut r_wire).unwrap(), 0); // removed components
+        assert_eq!(r_wire.len(), 0);
+
+        let adv = AdvancementsPacket {
+            reset: false,
+            advancements: vec![AdvancementEntry {
+                key: "minestom:root".to_owned(),
+                parent: None,
+                display: Some(AdvancementDisplayData {
+                    title: Component::text("Hi"),
+                    description: Component::empty(),
+                    icon: ItemStack::of(Material::DIAMOND, 4),
+                    frame_type: AdvancementFrameType::Task,
+                    flags: 0x02,
+                    background_texture: None,
+                    x: 1.0,
+                    y: 2.0,
+                }),
+                requirements: vec![vec!["ok".to_owned()]],
+                send_telemetry: false,
+            }],
+            identifiers_to_remove: Vec::new(),
+            progress: Vec::new(),
+            show_advancements: true,
+        };
+        let mut adv_wire = encode_packet_payload(&adv).unwrap();
+        assert_eq!(read_var_int(&mut adv_wire).unwrap(), 0x82);
+        let decoded_adv = decode_packet_exact::<AdvancementsPacket>(adv_wire).unwrap();
+        assert_eq!(decoded_adv, adv);
+        // Verify exact byte position of icon ItemStackTemplate (title+desc followed by DIAMOND id then count=4):
+        let mut icon_only = bytes::BytesMut::new();
+        crate::inventory::encode_item_stack_template(
+            &mut icon_only,
+            &ItemStack::of(Material::DIAMOND, 4),
+        )
+        .unwrap();
+        let full_bytes = encode_packet_payload(&adv).unwrap();
+        assert!(
+            full_bytes
+                .windows(icon_only.len())
+                .any(|w| w == icon_only.as_ref()),
+            "AdvancementsPacket must embed ItemStackTemplate bytes (item_id before count)"
         );
 
         let mut dlg_nbt = NbtCompound::new();

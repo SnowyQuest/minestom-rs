@@ -213,8 +213,9 @@ impl Decode for ScoreboardObjectivePacket {
 /// Clientbound `DisplayScoreboardPacket` (`0x62` in [`ConnectionState::Play`]).
 #[derive(Debug, Clone, PartialEq, Eq, PacketMeta)]
 pub struct DisplayScoreboardPacket {
-    /// Display slot (`0` = player list, `1` = sidebar, `2` = below name).
-    pub position: i8,
+    /// Display slot (`0` = list, `1` = sidebar, `2` = below name, `3..=18` = team sidebar colors;
+    /// encoded as `VarInt` on wire).
+    pub position: i32,
     /// Objective name (`""` clears the slot).
     pub score_name: String,
 }
@@ -226,15 +227,28 @@ impl PacketPayload for DisplayScoreboardPacket {
 
 impl Encode for DisplayScoreboardPacket {
     fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), ProtocolError> {
-        self.position.encode(buf)?;
+        if self.position < 0 {
+            return Err(ProtocolError::InvalidDiscriminant {
+                type_name: "DisplaySlot",
+                value: self.position,
+            });
+        }
+        write_var_int(buf, self.position);
         write_string(buf, &self.score_name, DEFAULT_MAX_STRING_CHARS)
     }
 }
 
 impl Decode for DisplayScoreboardPacket {
     fn decode<B: Buf>(buf: &mut B) -> Result<Self, ProtocolError> {
+        let position = read_var_int(buf)?;
+        if position < 0 {
+            return Err(ProtocolError::InvalidDiscriminant {
+                type_name: "DisplaySlot",
+                value: position,
+            });
+        }
         Ok(Self {
-            position: i8::decode(buf)?,
+            position,
             score_name: read_string(buf, DEFAULT_MAX_STRING_CHARS)?,
         })
     }

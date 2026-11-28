@@ -259,6 +259,12 @@ impl PacketPayload for ConfigPluginMessagePacket {
 
 impl Encode for ConfigPluginMessagePacket {
     fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), ProtocolError> {
+        if self.data.len() > 1_048_576 {
+            return Err(ProtocolError::InvalidLength {
+                len: self.data.len() as i32,
+                max: 1_048_576,
+            });
+        }
         write_string(buf, &self.channel, DEFAULT_MAX_STRING_CHARS)?;
         buf.put_slice(&self.data);
         Ok(())
@@ -268,7 +274,14 @@ impl Encode for ConfigPluginMessagePacket {
 impl Decode for ConfigPluginMessagePacket {
     fn decode<B: Buf>(buf: &mut B) -> Result<Self, ProtocolError> {
         let channel = read_string(buf, DEFAULT_MAX_STRING_CHARS)?;
-        let mut data = vec![0_u8; buf.remaining()];
+        let rem = buf.remaining();
+        if rem > 1_048_576 {
+            return Err(ProtocolError::InvalidLength {
+                len: rem as i32,
+                max: 1_048_576,
+            });
+        }
+        let mut data = vec![0_u8; rem];
         buf.copy_to_slice(&mut data);
         Ok(Self { channel, data })
     }
@@ -555,6 +568,56 @@ impl Decode for SelectKnownPacksPacket {
     }
 }
 
+/// Clientbound `ClearDialogPacket` (`0x11` in [`ConnectionState::Configuration`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PacketMeta)]
+pub struct ConfigClearDialogPacket;
+
+impl PacketPayload for ConfigClearDialogPacket {
+    const PACKET_ID: i32 = 0x11;
+    const STATE: ConnectionState = ConnectionState::Configuration;
+}
+
+impl Encode for ConfigClearDialogPacket {
+    fn encode<B: BufMut>(&self, _buf: &mut B) -> Result<(), ProtocolError> {
+        Ok(())
+    }
+}
+
+impl Decode for ConfigClearDialogPacket {
+    fn decode<B: Buf>(_buf: &mut B) -> Result<Self, ProtocolError> {
+        Ok(Self)
+    }
+}
+
+/// Clientbound `ShowDialogPacket` (`0x12` in [`ConnectionState::Configuration`], MC 26.2).
+///
+/// Uses `ClientboundShowDialogPacket.CONTEXT_FREE_STREAM_CODEC`: direct nameless NBT payload
+/// without a `Holder<Dialog>` VarInt registry-ID prefix.
+#[derive(Debug, Clone, PartialEq, PacketMeta)]
+pub struct ConfigShowDialogPacket {
+    /// Inline nameless network NBT compound representing the dialog definition.
+    pub dialog: NbtTag,
+}
+
+impl PacketPayload for ConfigShowDialogPacket {
+    const PACKET_ID: i32 = 0x12;
+    const STATE: ConnectionState = ConnectionState::Configuration;
+}
+
+impl Encode for ConfigShowDialogPacket {
+    fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), ProtocolError> {
+        self.dialog.encode(buf)
+    }
+}
+
+impl Decode for ConfigShowDialogPacket {
+    fn decode<B: Buf>(buf: &mut B) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            dialog: NbtTag::decode(buf)?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -584,6 +647,31 @@ mod tests {
         let mut b2 = encode_packet_payload(&rd).unwrap();
         let _ = read_var_int(&mut b2).unwrap();
         assert_eq!(decode_packet_exact::<RegistryDataPacket>(b2).unwrap(), rd);
+
+        let clr = ConfigClearDialogPacket;
+        let clr_wire = encode_packet_payload(&clr).unwrap();
+        assert_eq!(clr_wire.as_ref(), &[0x11]);
+        assert_eq!(
+            decode_packet_exact::<ConfigClearDialogPacket>(clr_wire.slice(1..)).unwrap(),
+            clr
+        );
+
+        let mut dlg_compound = minestom_nbt::NbtCompound::new();
+        dlg_compound.insert("type", NbtTag::String("minecraft:notice".to_owned()));
+        let dlg = ConfigShowDialogPacket {
+            dialog: NbtTag::Compound(dlg_compound),
+        };
+        let mut dlg_wire = encode_packet_payload(&dlg).unwrap();
+        assert_eq!(read_var_int(&mut dlg_wire).unwrap(), 0x12);
+        // Configuration ShowDialogPacket uses CONTEXT_FREE_STREAM_CODEC: first byte must be NBT TAG_Compound (0x0A), NOT VarInt(0)!
+        assert_eq!(dlg_wire[0], 0x0A);
+        assert_eq!(decode_packet_exact::<ConfigShowDialogPacket>(dlg_wire).unwrap(), dlg);
+
+        let oversized_plugin = ConfigPluginMessagePacket {
+            channel: "minecraft:brand".to_owned(),
+            data: vec![0_u8; 1_048_577],
+        };
+        assert!(encode_packet_payload(&oversized_plugin).is_err());
     }
 
     proptest! {
@@ -593,7 +681,9 @@ mod tests {
             let _ = decode_packet_exact::<ClientSettingsPacket>(b.clone());
             let _ = decode_packet_exact::<ClientSelectKnownPacksPacket>(b.clone());
             let _ = decode_packet_exact::<RegistryDataPacket>(b.clone());
-            let _ = decode_packet_exact::<ConfigTagsPacket>(b);
+            let _ = decode_packet_exact::<ConfigTagsPacket>(b.clone());
+            let _ = decode_packet_exact::<ConfigClearDialogPacket>(b.clone());
+            let _ = decode_packet_exact::<ConfigShowDialogPacket>(b);
         }
     }
 }

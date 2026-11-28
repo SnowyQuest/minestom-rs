@@ -12,10 +12,10 @@ At the same time, modular crates dramatically speed up incremental compilation, 
 
 ## Decision
 
-We adopt the 16-crate workspace + `xtask` layout below, organized into strict layers so all dependency edges point downward:
+We adopt the 17-crate workspace + `xtask` layout below, organized into strict layers so all dependency edges point downward:
 
 1. **Layer 0 (Leaf primitives & proc-macros):**
-   - `minestom-macros`: Procedural macros (`#[derive(Packet)]`, `#[derive(Event)]`) when justified; zero runtime dependencies.
+   - `minestom-macros`: Procedural derive macros (`#[derive(PacketMeta)]`) when justified; zero runtime dependencies.
    - `minestom-nbt`: Complete safe-Rust NBT + SNBT implementation supporting both named-root (Anvil/disk) and nameless-root (MC 1.20.2+ network) compounds.
 2. **Layer 1 (Core value types & engines):**
    - `minestom-core`: Coordinates (`Point`, `Vec3`, `Pos`, `BlockVec`, `ChunkPos`), `Key`/`NamespaceId`, handle IDs (`EntityId`, `PlayerId`, `InstanceId`), common enums (`GameMode`, `Difficulty`, `Hand`, `BlockFace`), and typed `Tag<T>` / `TagMap` backed by `minestom-nbt`.
@@ -45,6 +45,6 @@ We adopt the 16-crate workspace + `xtask` layout below, organized into strict la
 
 ## Consequences
 
-- Zero circular dependencies across all 16 crates.
+- Zero circular dependencies across all 17 crates.
 - Shared `[workspace.dependencies]` and strict `[workspace.lints]` (`#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `clippy::pedantic`) apply uniformly everywhere.
 - `cargo xtask codegen` writes deterministic Rust modules to `crates/minestom-data` from committed, checksum-verified `26.2-rv3` JSON resources so `cargo build` never touches the network.

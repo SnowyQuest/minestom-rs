@@ -10,6 +10,7 @@ use minestom_nbt::NbtTag;
 use minestom_text::Component;
 
 use super::scoreboard::{read_string_list, write_string_list};
+use crate::inventory::{decode_item_stack_template, encode_item_stack_template};
 use crate::{
     ConnectionState, DEFAULT_MAX_STRING_CHARS, Decode, Encode, PacketPayload, ProtocolError,
     read_prefixed_vec, read_string, read_var_int, write_prefixed_vec, write_string, write_var_int,
@@ -66,7 +67,7 @@ impl Encode for AdvancementDisplayData {
     fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), ProtocolError> {
         self.title.encode(buf)?;
         self.description.encode(buf)?;
-        self.icon.encode(buf)?;
+        encode_item_stack_template(buf, &self.icon)?;
         write_var_int(buf, self.frame_type as i32);
         let effective_flags = if self.background_texture.is_some() {
             self.flags | 0x01
@@ -86,7 +87,7 @@ impl Decode for AdvancementDisplayData {
     fn decode<B: Buf>(buf: &mut B) -> Result<Self, ProtocolError> {
         let title = Component::decode(buf)?;
         let description = Component::decode(buf)?;
-        let icon = ItemStack::decode(buf)?;
+        let icon = decode_item_stack_template(buf)?;
         let frame_type = AdvancementFrameType::from_id(read_var_int(buf)?)?;
         let flags = i32::decode(buf)?;
         let background_texture = if (flags & 0x01) != 0 {
@@ -317,7 +318,7 @@ impl Encode for StonecutterRecipeEntry {
             write_var_int(buf, id as i32);
         }
         write_var_int(buf, 5);
-        self.result.encode(buf)
+        encode_item_stack_template(buf, &self.result)
     }
 }
 
@@ -354,7 +355,7 @@ impl Decode for StonecutterRecipeEntry {
                 })?;
                 ItemStack::single(mat)
             }
-            5 => ItemStack::decode(buf)?,
+            5 => decode_item_stack_template(buf)?,
             other => {
                 return Err(ProtocolError::InvalidDiscriminant {
                     type_name: "SlotDisplayType",

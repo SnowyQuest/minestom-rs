@@ -4,7 +4,7 @@
 use bytes::{Buf, BufMut};
 use minestom_core::{BlockFace, BlockVec, Hand};
 use minestom_macros::PacketMeta;
-use minestom_nbt::{NbtCompound, NbtTag};
+use minestom_nbt::NbtCompound;
 
 use crate::{
     ConnectionState, Decode, Encode, PacketPayload, ProtocolError, read_var_int, read_var_long,
@@ -71,8 +71,8 @@ pub struct BlockEntityDataPacket {
     pub position: BlockVec,
     /// Protocol ID in `minecraft:block_entity_type`.
     pub block_entity_type: i32,
-    /// Optional nameless network [`NbtCompound`] (`TAG_End` `0x00` on wire if `None`).
-    pub data: Option<NbtCompound>,
+    /// Nameless network [`NbtCompound`] (`ByteBufCodecs.TRUSTED_COMPOUND_TAG`, non-null in MC 26.2).
+    pub data: NbtCompound,
 }
 
 impl PacketPayload for BlockEntityDataPacket {
@@ -84,32 +84,16 @@ impl Encode for BlockEntityDataPacket {
     fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), ProtocolError> {
         self.position.encode(buf)?;
         write_var_int(buf, self.block_entity_type);
-        if let Some(compound) = &self.data {
-            compound.encode(buf)
-        } else {
-            buf.put_u8(0x00);
-            Ok(())
-        }
+        self.data.encode(buf)
     }
 }
 
 impl Decode for BlockEntityDataPacket {
     fn decode<B: Buf>(buf: &mut B) -> Result<Self, ProtocolError> {
-        let position = BlockVec::decode(buf)?;
-        let block_entity_type = read_var_int(buf)?;
-        let data = match NbtTag::decode(buf)? {
-            NbtTag::End => None,
-            NbtTag::Compound(c) => Some(c),
-            other => {
-                return Err(ProtocolError::InvalidField(format!(
-                    "expected Compound or End in BlockEntityDataPacket, got {other:?}"
-                )));
-            }
-        };
         Ok(Self {
-            position,
-            block_entity_type,
-            data,
+            position: BlockVec::decode(buf)?,
+            block_entity_type: read_var_int(buf)?,
+            data: NbtCompound::decode(buf)?,
         })
     }
 }
@@ -418,6 +402,7 @@ impl Decode for ClientUseItemPacket {
 
 #[cfg(test)]
 mod tests {
+    use minestom_nbt::NbtTag;
     use proptest::prelude::*;
 
     use super::*;
@@ -456,13 +441,29 @@ mod tests {
         let be = BlockEntityDataPacket {
             position: BlockVec::new(1, 40, 1),
             block_entity_type: 1,
-            data: Some(nbt),
+            data: nbt,
         };
         let mut beb = encode_packet_payload(&be).unwrap();
         assert_eq!(read_var_int(&mut beb).unwrap(), 0x06);
         assert_eq!(
             decode_packet_exact::<BlockEntityDataPacket>(beb).unwrap(),
             be
+        );
+
+        // Vanilla 26.2 ClientboundBlockEntityDataPacket uses TRUSTED_COMPOUND_TAG (rejects TAG_End).
+        let empty_be = BlockEntityDataPacket {
+            position: BlockVec::ZERO,
+            block_entity_type: 0,
+            data: NbtCompound::new(),
+        };
+        let empty_wire = encode_packet_payload(&empty_be).unwrap();
+        // 0x06 packet ID + 8-byte BlockPos (0) + VarInt(0) + TAG_Compound(0x0A) + TAG_End(0x00)
+        assert_eq!(&empty_wire[10..], &[0x0A, 0x00]);
+        assert!(
+            decode_packet_exact::<BlockEntityDataPacket>(bytes::Bytes::from_static(&[
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00
+            ]))
+            .is_err()
         );
     }
 

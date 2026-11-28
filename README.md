@@ -292,6 +292,8 @@ cargo bench -p minestom --bench chunk_bench
 
 ## Additional Documentation
 
+- [Agent Guidelines & Protocol Invariants (`AGENTS.md`)](AGENTS.md)
+- [Reusable Agent Skills (`.agents/skills/`)](.agents/skills/)
 - [Upstream Minestom Parity Matrix](docs/PARITY.md)
 - [Migrating from Java Minestom](docs/MIGRATING_FROM_MINESTOM.md)
 - [Architecture Decision Records (`docs/adr/`)](docs/adr/)

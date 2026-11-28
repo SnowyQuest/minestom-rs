@@ -119,6 +119,79 @@ fn decode_known_component_payload<B: Buf>(
     }
 }
 
+fn decode_material(raw_mat: i32) -> Result<Material, ProtocolError> {
+    if raw_mat < 0 {
+        return Err(ProtocolError::InvalidDiscriminant {
+            type_name: "Material",
+            value: raw_mat,
+        });
+    }
+    Material::from_id(raw_mat as u32).map_err(|_| ProtocolError::InvalidDiscriminant {
+        type_name: "Material",
+        value: raw_mat,
+    })
+}
+
+fn encode_component_patch<B: BufMut>(
+    buf: &mut B,
+    stack: &ItemStack,
+    untrusted: bool,
+) -> Result<(), ProtocolError> {
+    write_var_int(buf, stack.added_components().len() as i32);
+    write_var_int(buf, stack.removed_components().len() as i32);
+    for (&cid, val) in stack.added_components() {
+        write_var_int(buf, cid);
+        if untrusted {
+            let mut tmp = BytesMut::new();
+            encode_component_payload(&mut tmp, val)?;
+            write_byte_array(buf, &tmp, 65_536)?;
+        } else {
+            encode_component_payload(buf, val)?;
+        }
+    }
+    for &rem_id in stack.removed_components() {
+        write_var_int(buf, rem_id);
+    }
+    Ok(())
+}
+
+fn decode_component_patch<B: Buf>(
+    buf: &mut B,
+    untrusted: bool,
+) -> Result<(BTreeMap<i32, DataComponentValue>, BTreeSet<i32>), ProtocolError> {
+    let added_len = read_var_int(buf)?;
+    let removed_len = read_var_int(buf)?;
+    if !(0..=256).contains(&added_len) || !(0..=256).contains(&removed_len) {
+        return Err(ProtocolError::InvalidLength {
+            len: added_len.max(removed_len),
+            max: 256,
+        });
+    }
+    let mut added = BTreeMap::new();
+    for _ in 0..added_len {
+        let cid = read_var_int(buf)?;
+        let val = if untrusted {
+            let raw_bytes = read_byte_array(buf, 65_536)?;
+            let mut slice = raw_bytes.as_slice();
+            match decode_known_component_payload(&mut slice, cid) {
+                Ok(parsed) if slice.is_empty() => parsed,
+                _ => DataComponentValue::RawOpaque {
+                    id: cid,
+                    bytes: raw_bytes,
+                },
+            }
+        } else {
+            decode_known_component_payload(buf, cid)?
+        };
+        added.insert(cid, val);
+    }
+    let mut removed = BTreeSet::new();
+    for _ in 0..removed_len {
+        removed.insert(read_var_int(buf)?);
+    }
+    Ok((added, removed))
+}
+
 impl Encode for ItemStack {
     fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), ProtocolError> {
         if self.is_air() {
@@ -127,16 +200,7 @@ impl Encode for ItemStack {
         }
         write_var_int(buf, self.amount() as i32);
         write_var_int(buf, self.material().id() as i32);
-        write_var_int(buf, self.added_components().len() as i32);
-        write_var_int(buf, self.removed_components().len() as i32);
-        for (&cid, val) in self.added_components() {
-            write_var_int(buf, cid);
-            encode_component_payload(buf, val)?;
-        }
-        for &rem_id in self.removed_components() {
-            write_var_int(buf, rem_id);
-        }
-        Ok(())
+        encode_component_patch(buf, self, false)
     }
 }
 
@@ -146,38 +210,50 @@ impl Decode for ItemStack {
         if amount <= 0 {
             return Ok(Self::AIR);
         }
-        let raw_mat = read_var_int(buf)?;
-        if raw_mat < 0 {
-            return Err(ProtocolError::InvalidDiscriminant {
-                type_name: "Material",
-                value: raw_mat,
-            });
-        }
-        let material =
-            Material::from_id(raw_mat as u32).map_err(|_| ProtocolError::InvalidDiscriminant {
-                type_name: "Material",
-                value: raw_mat,
-            })?;
-        let added_len = read_var_int(buf)?;
-        let removed_len = read_var_int(buf)?;
-        if !(0..=256).contains(&added_len) || !(0..=256).contains(&removed_len) {
-            return Err(ProtocolError::InvalidLength {
-                len: added_len.max(removed_len),
-                max: 256,
-            });
-        }
-        let mut added = BTreeMap::new();
-        for _ in 0..added_len {
-            let cid = read_var_int(buf)?;
-            let val = decode_known_component_payload(buf, cid)?;
-            added.insert(cid, val);
-        }
-        let mut removed = BTreeSet::new();
-        for _ in 0..removed_len {
-            removed.insert(read_var_int(buf)?);
-        }
+        let material = decode_material(read_var_int(buf)?)?;
+        let (added, removed) = decode_component_patch(buf, false)?;
         Ok(Self::from_parts(material, amount as u32, added, removed))
     }
+}
+
+/// Encodes a non-empty [`ItemStack`] using MC 26.2 `ItemStackTemplate.STREAM_CODEC`
+/// (`item_id` VarInt first, then `count` VarInt, then `DataComponentPatch`).
+pub fn encode_item_stack_template<B: BufMut>(
+    buf: &mut B,
+    stack: &ItemStack,
+) -> Result<(), ProtocolError> {
+    if stack.is_air() {
+        return Err(ProtocolError::InvalidField(
+            "ItemStackTemplate cannot encode air or empty stack".to_owned(),
+        ));
+    }
+    write_var_int(buf, stack.material().id() as i32);
+    write_var_int(buf, stack.amount() as i32);
+    encode_component_patch(buf, stack, false)
+}
+
+/// Decodes a non-empty [`ItemStack`] using MC 26.2 `ItemStackTemplate.STREAM_CODEC`
+/// (`item_id` VarInt first, then `count` VarInt, then `DataComponentPatch`).
+pub fn decode_item_stack_template<B: Buf>(buf: &mut B) -> Result<ItemStack, ProtocolError> {
+    let material = decode_material(read_var_int(buf)?)?;
+    if material == Material::AIR {
+        return Err(ProtocolError::InvalidField(
+            "ItemStackTemplate item cannot be minecraft:air".to_owned(),
+        ));
+    }
+    let amount = read_var_int(buf)?;
+    if amount <= 0 {
+        return Err(ProtocolError::InvalidField(format!(
+            "ItemStackTemplate count must be positive, got {amount}"
+        )));
+    }
+    let (added, removed) = decode_component_patch(buf, false)?;
+    Ok(ItemStack::from_parts(
+        material,
+        amount as u32,
+        added,
+        removed,
+    ))
 }
 
 /// Encodes `stack` using MC 26.2's `ItemStack.UNTRUSTED_NETWORK_TYPE` (length-prefixed component
@@ -192,18 +268,7 @@ pub fn encode_untrusted_item_stack<B: BufMut>(
     }
     write_var_int(buf, stack.amount() as i32);
     write_var_int(buf, stack.material().id() as i32);
-    write_var_int(buf, stack.added_components().len() as i32);
-    write_var_int(buf, stack.removed_components().len() as i32);
-    for (&cid, val) in stack.added_components() {
-        write_var_int(buf, cid);
-        let mut tmp = BytesMut::new();
-        encode_component_payload(&mut tmp, val)?;
-        write_byte_array(buf, &tmp, 65_536)?;
-    }
-    for &rem_id in stack.removed_components() {
-        write_var_int(buf, rem_id);
-    }
-    Ok(())
+    encode_component_patch(buf, stack, true)
 }
 
 /// Decodes `ItemStack.UNTRUSTED_NETWORK_TYPE`, safely preserving any unknown creative component
@@ -213,44 +278,8 @@ pub fn decode_untrusted_item_stack<B: Buf>(buf: &mut B) -> Result<ItemStack, Pro
     if amount <= 0 {
         return Ok(ItemStack::AIR);
     }
-    let raw_mat = read_var_int(buf)?;
-    if raw_mat < 0 {
-        return Err(ProtocolError::InvalidDiscriminant {
-            type_name: "Material",
-            value: raw_mat,
-        });
-    }
-    let material =
-        Material::from_id(raw_mat as u32).map_err(|_| ProtocolError::InvalidDiscriminant {
-            type_name: "Material",
-            value: raw_mat,
-        })?;
-    let added_len = read_var_int(buf)?;
-    let removed_len = read_var_int(buf)?;
-    if !(0..=256).contains(&added_len) || !(0..=256).contains(&removed_len) {
-        return Err(ProtocolError::InvalidLength {
-            len: added_len.max(removed_len),
-            max: 256,
-        });
-    }
-    let mut added = BTreeMap::new();
-    for _ in 0..added_len {
-        let cid = read_var_int(buf)?;
-        let raw_bytes = read_byte_array(buf, 65_536)?;
-        let mut slice = raw_bytes.as_slice();
-        let val = match decode_known_component_payload(&mut slice, cid) {
-            Ok(parsed) if slice.is_empty() => parsed,
-            _ => DataComponentValue::RawOpaque {
-                id: cid,
-                bytes: raw_bytes,
-            },
-        };
-        added.insert(cid, val);
-    }
-    let mut removed = BTreeSet::new();
-    for _ in 0..removed_len {
-        removed.insert(read_var_int(buf)?);
-    }
+    let material = decode_material(read_var_int(buf)?)?;
+    let (added, removed) = decode_component_patch(buf, true)?;
     Ok(ItemStack::from_parts(
         material,
         amount as u32,
@@ -625,11 +654,11 @@ impl Decode for EntityEquipmentPacket {
     }
 }
 
-/// Clientbound `HeldItemChangePacket` (`0x69` in [`ConnectionState::Play`]).
+/// Clientbound `HeldItemChangePacket` (`0x69` in [`ConnectionState::Play`], `ClientboundSetHeldSlotPacket`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PacketMeta)]
 pub struct HeldItemChangePacket {
-    /// Selected hotbar slot (`0..=8`).
-    pub slot: i8,
+    /// Selected hotbar slot (`0..=8`, `VarInt` in MC 26.2).
+    pub slot: i32,
 }
 
 impl PacketPayload for HeldItemChangePacket {
@@ -639,14 +668,15 @@ impl PacketPayload for HeldItemChangePacket {
 
 impl Encode for HeldItemChangePacket {
     fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), ProtocolError> {
-        self.slot.encode(buf)
+        write_var_int(buf, self.slot);
+        Ok(())
     }
 }
 
 impl Decode for HeldItemChangePacket {
     fn decode<B: Buf>(buf: &mut B) -> Result<Self, ProtocolError> {
         Ok(Self {
-            slot: i8::decode(buf)?,
+            slot: read_var_int(buf)?,
         })
     }
 }
@@ -975,6 +1005,45 @@ mod tests {
             decode_packet_exact::<ClientClickWindowPacket>(clb).unwrap(),
             click
         );
+
+        // Vanilla 26.2 ClientboundSetHeldSlotPacket (`0x69`) encodes `slot` as VarInt.
+        let held_small = HeldItemChangePacket { slot: 7 };
+        let held_small_wire = encode_packet_payload(&held_small).unwrap();
+        assert_eq!(held_small_wire.as_ref(), &[0x69, 0x07]);
+        let mut held_small_body = held_small_wire.slice(1..);
+        assert_eq!(
+            decode_packet_exact::<HeldItemChangePacket>(held_small_body.split_off(0)).unwrap(),
+            held_small
+        );
+
+        let held_large = HeldItemChangePacket { slot: 200 };
+        let held_large_wire = encode_packet_payload(&held_large).unwrap();
+        assert_eq!(held_large_wire.as_ref(), &[0x69, 0xC8, 0x01]);
+        let mut held_large_body = held_large_wire;
+        assert_eq!(read_var_int(&mut held_large_body).unwrap(), 0x69);
+        assert_eq!(
+            decode_packet_exact::<HeldItemChangePacket>(held_large_body).unwrap(),
+            held_large
+        );
+
+        // Vanilla 26.2 ItemStackTemplate.STREAM_CODEC writes item_id BEFORE count.
+        let template_stack = ItemStack::of(Material::DIAMOND_SWORD, 3);
+        let mut tpl_buf = BytesMut::new();
+        encode_item_stack_template(&mut tpl_buf, &template_stack).unwrap();
+        let tpl_bytes = tpl_buf.freeze();
+        let mut r = tpl_bytes.clone();
+        assert_eq!(read_var_int(&mut r).unwrap(), Material::DIAMOND_SWORD.id() as i32);
+        assert_eq!(read_var_int(&mut r).unwrap(), 3);
+        assert_eq!(read_var_int(&mut r).unwrap(), 0);
+        assert_eq!(read_var_int(&mut r).unwrap(), 0);
+        assert!(!r.has_remaining());
+
+        let mut dec_r = tpl_bytes;
+        assert_eq!(decode_item_stack_template(&mut dec_r).unwrap(), template_stack);
+        assert!(!dec_r.has_remaining());
+
+        let mut air_buf = BytesMut::new();
+        assert!(encode_item_stack_template(&mut air_buf, &ItemStack::AIR).is_err());
     }
 
     proptest! {

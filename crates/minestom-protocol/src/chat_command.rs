@@ -13,7 +13,7 @@ use crate::{
 /// Serverbound `ClientCommandChatPacket` (`0x07` in [`ConnectionState::Play`], unsigned `/command`).
 #[derive(Debug, Clone, PartialEq, Eq, PacketMeta)]
 pub struct ClientCommandChatPacket {
-    /// Command string without leading `/` (max `256` chars).
+    /// Command string without leading `/` (max `32_767` chars).
     pub message: String,
 }
 
@@ -24,14 +24,14 @@ impl PacketPayload for ClientCommandChatPacket {
 
 impl Encode for ClientCommandChatPacket {
     fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), ProtocolError> {
-        write_string(buf, &self.message, 256)
+        write_string(buf, &self.message, DEFAULT_MAX_STRING_CHARS)
     }
 }
 
 impl Decode for ClientCommandChatPacket {
     fn decode<B: Buf>(buf: &mut B) -> Result<Self, ProtocolError> {
         Ok(Self {
-            message: read_string(buf, 256)?,
+            message: read_string(buf, DEFAULT_MAX_STRING_CHARS)?,
         })
     }
 }
@@ -74,7 +74,7 @@ impl Decode for ArgumentSignatureEntry {
 /// Serverbound `ClientSignedCommandChatPacket` (`0x08` in [`ConnectionState::Play`]).
 #[derive(Debug, Clone, PartialEq, Eq, PacketMeta)]
 pub struct ClientSignedCommandChatPacket {
-    /// Command string without leading `/` (max `256` chars).
+    /// Command string without leading `/` (max `32_767` chars).
     pub message: String,
     /// Epoch millis timestamp.
     pub timestamp: i64,
@@ -97,7 +97,7 @@ impl PacketPayload for ClientSignedCommandChatPacket {
 
 impl Encode for ClientSignedCommandChatPacket {
     fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), ProtocolError> {
-        write_string(buf, &self.message, 256)?;
+        write_string(buf, &self.message, DEFAULT_MAX_STRING_CHARS)?;
         self.timestamp.encode(buf)?;
         self.salt.encode(buf)?;
         write_prefixed_vec(buf, &self.signatures, 8)?;
@@ -109,7 +109,7 @@ impl Encode for ClientSignedCommandChatPacket {
 
 impl Decode for ClientSignedCommandChatPacket {
     fn decode<B: Buf>(buf: &mut B) -> Result<Self, ProtocolError> {
-        let message = read_string(buf, 256)?;
+        let message = read_string(buf, DEFAULT_MAX_STRING_CHARS)?;
         let timestamp = i64::decode(buf)?;
         let salt = i64::decode(buf)?;
         let signatures = read_prefixed_vec(buf, 8)?;
@@ -363,6 +363,8 @@ pub mod node_flags {
     pub const HAS_REDIRECT: u8 = 0x08;
     /// Node specifies custom `suggestions_type` (`0x10`, e.g. `"minecraft:ask_server"`).
     pub const HAS_SUGGESTIONS_TYPE: u8 = 0x10;
+    /// Node is restricted to higher permission levels (`0x20`).
+    pub const RESTRICTED: u8 = 0x20;
 }
 
 /// Single node inside [`DeclareCommandsPacket`] (`0x10`).
@@ -572,7 +574,7 @@ impl Decode for DeclareCommandsPacket {
 pub struct DisguisedChatPacket {
     /// Chat content component.
     pub message: Component,
-    /// `minecraft:chat_type` registry ID.
+    /// `minecraft:chat_type` registry ID (`0`-based; encoded on wire as `id + 1` per `Holder<ChatType>`).
     pub chat_type: i32,
     /// Formatted sender display name.
     pub sender_name: Component,
@@ -587,8 +589,14 @@ impl PacketPayload for DisguisedChatPacket {
 
 impl Encode for DisguisedChatPacket {
     fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), ProtocolError> {
+        if self.chat_type < 0 {
+            return Err(ProtocolError::InvalidDiscriminant {
+                type_name: "ChatTypeHolder",
+                value: self.chat_type,
+            });
+        }
         self.message.encode(buf)?;
-        write_var_int(buf, self.chat_type);
+        write_var_int(buf, self.chat_type.saturating_add(1));
         self.sender_name.encode(buf)?;
         self.target_name.encode(buf)
     }
@@ -596,9 +604,17 @@ impl Encode for DisguisedChatPacket {
 
 impl Decode for DisguisedChatPacket {
     fn decode<B: Buf>(buf: &mut B) -> Result<Self, ProtocolError> {
+        let message = Component::decode(buf)?;
+        let raw_chat_type = read_var_int(buf)?;
+        if raw_chat_type <= 0 {
+            return Err(ProtocolError::InvalidDiscriminant {
+                type_name: "ChatTypeHolder",
+                value: raw_chat_type,
+            });
+        }
         Ok(Self {
-            message: Component::decode(buf)?,
-            chat_type: read_var_int(buf)?,
+            message,
+            chat_type: raw_chat_type - 1,
             sender_name: Component::decode(buf)?,
             target_name: Option::<Component>::decode(buf)?,
         })
@@ -700,6 +716,38 @@ mod tests {
             decode_packet_exact::<ClientChatMessagePacket>(b2).unwrap(),
             chat
         );
+
+        // Long commands (> 256 chars) match Vanilla `readUtf()` 32767 limit.
+        let long_cmd = ClientCommandChatPacket {
+            message: "give @p diamond_sword ".to_owned() + &"a".repeat(300),
+        };
+        let mut lc_wire = encode_packet_payload(&long_cmd).unwrap();
+        assert_eq!(read_var_int(&mut lc_wire).unwrap(), 0x07);
+        assert_eq!(
+            decode_packet_exact::<ClientCommandChatPacket>(lc_wire).unwrap(),
+            long_cmd
+        );
+
+        // DisguisedChatPacket (`0x21`): Holder<ChatType> encodes `id + 1`, so `0` -> `1`.
+        let disguised = DisguisedChatPacket {
+            message: Component::text("hello"),
+            chat_type: 0,
+            sender_name: Component::text("Alice"),
+            target_name: None,
+        };
+        let mut d_wire = encode_packet_payload(&disguised).unwrap();
+        assert_eq!(read_var_int(&mut d_wire).unwrap(), 0x21);
+        let d_body = d_wire.clone();
+        let _ = Component::decode(&mut d_wire).unwrap();
+        assert_eq!(read_var_int(&mut d_wire).unwrap(), 1);
+        assert_eq!(
+            decode_packet_exact::<DisguisedChatPacket>(d_body).unwrap(),
+            disguised
+        );
+        let mut bad_direct = bytes::BytesMut::new();
+        Component::text("hello").encode(&mut bad_direct).unwrap();
+        write_var_int(&mut bad_direct, 0);
+        assert!(decode_packet_exact::<DisguisedChatPacket>(bad_direct.freeze()).is_err());
     }
 
     proptest! {
